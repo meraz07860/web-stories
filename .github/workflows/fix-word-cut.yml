@@ -1,0 +1,107 @@
+name: Fix GrowthIQ word cut in story images
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/fix-word-cut.yml'
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pillow
+      - name: Redraw story text inside safe margins
+        run: |
+          python3 - <<'PY'
+          import html, os, re
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageEnhance
+          SLUGS = [
+            'florida-vs-nebraska-reliaquest-bowl-result-22-18',
+            'icici-bank-net-banking-down-31-december-2026',
+            'india-women-south-africa-women-3rd-t20i-result',
+            'jee-main-2027-session-1-city-slip-admit-card',
+            'new-years-day-2027-india-bank-holiday-open-closed',
+            'new-years-eve-2026-india-celebrations-goa-delhi',
+            'penn-state-vs-kentucky-music-city-bowl-result-27-20',
+            'samsung-galaxy-s27-ultra-leaks-launch-price-camera',
+            'us-power-grid-emergency-orders-5-states',
+            'usc-vs-ole-miss-las-vegas-bowl-result-35-24',
+          ]
+          FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
+          def wrap(draw, text, font, maxw):
+              lines, cur = [], ''
+              for word in text.split():
+                  trial = (cur + ' ' + word).strip()
+                  if draw.textlength(trial, font=font) <= maxw or not cur:
+                      cur = trial
+                  else:
+                      lines.append(cur); cur = word
+              if cur: lines.append(cur)
+              return lines
+          changed = 0
+          for slug in SLUGS:
+              base = os.path.join('stories', slug)
+              index = os.path.join(base, 'index.html')
+              if not os.path.exists(index):
+                  print('skip missing', slug); continue
+              src_html = open(index, encoding='utf-8').read()
+              fixed_html = src_html.replace('top:52px;right:26px;bottom:92px;left:26px', 'top:0;right:0;bottom:0;left:0')
+              if fixed_html != src_html:
+                  open(index, 'w', encoding='utf-8').write(fixed_html)
+              for m in re.finditer(r'<amp-img src="([^"]+)"[^>]*alt="([^"]*)"', src_html):
+                  rel, alt = m.group(1), html.unescape(m.group(2)).strip()
+                  path = os.path.normpath(os.path.join(base, rel))
+                  if not alt or not os.path.exists(path):
+                      print('skip', path); continue
+                  im = Image.open(path).convert('RGB')
+                  w, h = im.size
+                  sx, sy = w / 720.0, h / 1280.0
+                  top, bottom = int(430 * sy), int(830 * sy)
+                  band = im.crop((0, top, w, bottom)).filter(ImageFilter.GaussianBlur(radius=max(18, int(30 * sx))))
+                  band = ImageEnhance.Brightness(band).enhance(0.5)
+                  im.paste(band, (0, top))
+                  draw = ImageDraw.Draw(im, 'RGBA')
+                  maxw = w - int(150 * sx)
+                  chosen = None
+                  for size in range(int(60 * sx), int(27 * sx), -2):
+                      font = ImageFont.truetype(FONT, size)
+                      lines = wrap(draw, alt, font, maxw)
+                      lh = int(size * 1.22)
+                      if lh * len(lines) <= int(310 * sy) and all(draw.textlength(x, font=font) <= maxw for x in lines):
+                          chosen = (font, lines, lh); break
+                  if not chosen:
+                      font = ImageFont.truetype(FONT, int(28 * sx))
+                      lines = wrap(draw, alt, font, maxw); lh = int(28 * sx * 1.22)
+                      chosen = (font, lines, lh)
+                  font, lines, lh = chosen
+                  text_h = lh * len(lines)
+                  cy = int(630 * sy)
+                  pad_x, pad_y = int(38 * sx), int(34 * sy)
+                  box = [pad_x, cy - text_h // 2 - pad_y, w - pad_x, cy + text_h // 2 + pad_y]
+                  draw.rounded_rectangle(box, radius=int(26 * sx), fill=(0, 0, 0, 150))
+                  y = cy - text_h // 2
+                  for line in lines:
+                      tw = draw.textlength(line, font=font)
+                      draw.text(((w - tw) / 2, y), line, font=font, fill=(255, 255, 255), stroke_width=max(1, int(2 * sx)), stroke_fill=(0, 0, 0))
+                      y += lh
+                  im.save(path, quality=90)
+                  changed += 1
+                  print('fixed', path, alt[:60])
+          home = open('index.html', encoding='utf-8').read()
+          home = home.replace('#growthiq .thumb{aspect-ratio:9/14;background:#111}', '#growthiq .thumb{aspect-ratio:9/16;background:#111}')
+          home = home.replace('#growthiq .thumb img{object-fit:contain;padding:10px 10px 26px;box-sizing:border-box;background:#111}', '#growthiq .thumb img{object-fit:cover;padding:0;box-sizing:border-box;background:#111}')
+          open('index.html', 'w', encoding='utf-8').write(home)
+          print('images fixed:', changed)
+          PY
+      - name: Commit fixed images
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git diff --cached --quiet || git commit -m 'Fix GrowthIQ word cut: redraw story text inside safe margins'
+          git push
